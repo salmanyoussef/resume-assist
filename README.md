@@ -1,6 +1,8 @@
 # Ressist — Resume Assist
 
-Ressist is a system that takes a **job posting** as input and uses your **already stored experience** to generate a **resume** and/or **cover letter** for that job. You choose: resume only, cover letter only, or both.
+**Why this exists:** This project was built to help draft **cover letters for freelance applications on Upwork** (and similar platforms), grounded in **my own past experience**—so proposals stay specific and consistent instead of generic. It grew into a small full-stack tool for storing experience, retrieving what fits each job, and generating **resumes** and/or **letters** in one place.
+
+Ressist takes a **job title**, **job description**, and optional **organization / client context** (e.g. size or platform hints from job boards), then uses your **stored experience** to generate a **resume** and/or **cover letter**. You choose: resume only, cover letter only, or both.
 
 - **Experience** is stored in a local Weaviate database. You can add and view/modify entries: job experience, projects, competitions, certificates, education, and other items.
 - **Search** uses a **70% vector similarity / 30% BM25** hybrid to pick the most relevant experience for each job.
@@ -47,7 +49,7 @@ Wait a few seconds, then check that the container is running:
 docker compose ps
 ```
 
-You should see a container named `ressist-weaviate-1` (or similar) with status “Up”. Weaviate will listen on **port 8080** (and 50051 for gRPC).
+You should see a container named `ressist-weaviate-1` (or similar) with status “Up”. Ressist Weaviate listens on **port 18080** (and **15051** for gRPC), so it can run alongside other projects that use 8080.
 
 ### Step 3: Configure environment variables
 
@@ -64,7 +66,8 @@ You should see a container named `ressist-weaviate-1` (or similar) with status �
    - If you use Cohere for embeddings, set **`COHERE_API_KEY`** and `EMBEDDING_PROVIDER=cohere`.
 
 3. Optional:
-   - **`WEAVIATE_URL`** — Default is `http://localhost:8080`. Change only if Weaviate runs elsewhere.
+   - **`WEAVIATE_URL`** — Default is `http://localhost:18080`.
+   - **`WEAVIATE_GRPC_PORT`** — Default is `15051`.
    - **`OPENAI_MODEL`** — Model for generation (default `gpt-4o`).
 
 Save the file.
@@ -104,10 +107,11 @@ Leave this running. The app will be at **http://localhost:5173**. The dev server
 ### Step 6: Use the app
 
 1. Open **http://localhost:5173** in your browser.
-2. **Add experience** — In “Add experience”, choose a type (Job experience, Project, Competition, Certificate, Education, Other), fill in title, company/institution, dates, and content. Click “Add experience”.
-3. **View / modify experience** — In “View / modify experience”, click “Refresh list” to see everything in the database. You can **Edit** (loads into the form so you can save as new) or **Delete**.
-4. (Optional) **Cover letter sample** — Paste a past cover letter so new letters match your tone.
-5. **Generate** — Paste a job posting in “Generate from job posting”. Check **Generate resume** and/or **Generate cover letter**, then click **Generate**. Results appear below.
+2. **Career profiles** — In “Career profiles”, add personas (e.g. AI engineer, cybersecurity, tutor) with an optional description. When adding or editing experiences, tag them with one or more profiles, or leave tags empty for **global** entries used in every lane.
+3. **Add experience** — Use free-form extract, bulk extract, or the structured form. Optionally tag with profiles (see above).
+4. **View / modify experience** — In “View / modify experience”, click “Refresh list”, then expand a row. You can **Edit** an entry in place, attach **testimonials**, or **Delete**. Use **Download JSON backup** to save *career profiles, all experiences, and testimonials* to a file (`GET /api/experience/export`). From the backend shell you can also run `python scripts/export_experiences_json.py path/to/backup.json`.
+5. (Optional) **Cover letter sample** — Paste a past cover letter so new letters match your tone.
+6. **Generate** — In “Generate from job posting”, optionally choose a **career profile** to scope experience; fill in **Job title** and **Job description** (at least one is required; both are recommended). Optionally expand **Organization / client information** for extra context. Check **Generate resume** and/or **Generate cover letter**, then click **Generate**. Results appear below.
 
 If you request a **resume** and have not installed **Deno**, the resume step will error; install Deno (see Prerequisites) and try again.
 
@@ -117,7 +121,7 @@ If you request a **resume** and have not installed **Deno**, the resume step wil
 
 | Component | Command | URL |
 |-----------|--------|-----|
-| Weaviate | `docker compose up -d` (from project root) | http://localhost:8080 |
+| Weaviate | `docker compose up -d` (from project root) | http://localhost:18080 |
 | Backend | `uvicorn app.main:app --reload ...` (from `backend/`) | http://localhost:8000 |
 | Frontend | `npm run dev` (from `frontend/`) | http://localhost:5173 |
 
@@ -138,6 +142,20 @@ Each experience entry has a **type** so the system (and you) can tell them apart
 
 All types are stored in the same Weaviate collection and used together for hybrid search and for the resume RLM.
 
+### Other Weaviate classes (local Docker)
+
+| Class | Purpose |
+|--------|--------|
+| **`CareerProfile`** | Named personas (AI engineer, cybersecurity, tutor, …) with optional description; experiences link via `profile_ids`. |
+| **`Experience`** | Your profile entries (hybrid search + RLM); optional `profile_ids` tags for lane-specific generation. |
+| **`Testimonial`** | Optional quotes linked to an experience (`experience_id`); listed in the dashboard; merged onto matching rows in hybrid search, cover letter generation, and RLM tool results. |
+| **`CoverLetterSample`** | Optional past letters for tone. |
+| **`JobPosting`** | One row per generate: job title, description, org hints, and a snapshot of the full context. Generated resumes/cover letters reference this via `job_posting_id`. |
+| **`GeneratedResume`** / **`GeneratedCoverLetter`** | Saved outputs; **Delete job** in the dashboard removes the `JobPosting` and all linked generated docs. |
+| **`JobPosting` API** | `GET /job-postings/tree` — grouped JSON for the UI. `DELETE /job-postings/{id}` — cascade delete. |
+
+Older generated documents without a `job_posting_id` still appear under **Earlier saves** in the dashboard.
+
 ---
 
 ## Hybrid search: 70% vector, 30% BM25
@@ -148,6 +166,29 @@ Relevance for a job posting is computed with **hybrid search**:
 - **30%** from **BM25** (keyword match).
 
 So both meaning and exact terms (e.g. “Python”, “AWS”) influence which experiences are used for the cover letter and for the RLM when building the resume.
+
+### Type-weighted re-ranking (certificates vs jobs)
+
+After hybrid search, Ressist **fetches more candidates** than the final `top_k`, then **re-sorts** by  
+`hybrid_score × type_weight` so short entries (e.g. **certificate**) are less likely to crowd out **job** or **project** experience when scores are similar. Defaults favor jobs/projects; tune with `RETRIEVAL_WEIGHT_*` and `RETRIEVAL_TYPE_BOOST` in `.env` (see `.env.example`).
+
+### Performance (local dev)
+
+The backend **reuses** one Weaviate connection and **reuses** OpenAI (or Cohere) embedding/chat clients instead of reconnecting on every request. The unified **Generate** endpoint runs **resume + cover letter in parallel** when both are requested. Hybrid search with type-boost fetches **fewer overfetched objects** than `3×k` while keeping quality (bounded ~`1.65×k + 12`, capped by `RETRIEVAL_MAX_CANDIDATES`). Set `WEAVIATE_REUSE_CONNECTION=false` only for special debugging.
+
+### Resume RLM and retrieval breadth
+
+The RLM’s `retrieve_top_k_experiences` tool **clamps `k`** per run between a **min** and **max** (and DSPy gets **`RLM_MAX_ITERATIONS`** / **`RLM_MAX_LLM_CALLS`**).
+
+**`RLM_PARAMS_MODE`** (in `.env`):
+
+| Mode | Behavior |
+|------|-----------|
+| **`fixed`** (default) | Use `RLM_RETRIEVAL_MIN_K`, `RLM_RETRIEVAL_MAX_K`, `RLM_MAX_ITERATIONS`, `RLM_MAX_LLM_CALLS` as you set them. |
+| **`heuristic`** | Derives those four numbers from your **experience count**, **type mix** (many jobs/projects → treat as freelance-heavy), and **job text length** — **no extra API call**. Values are clamped to safe rails inside the code. |
+| **`agent`** | One small **JSON** completion (model: **`RLM_PARAMS_AGENT_MODEL`**, default `gpt-4o-mini`) chooses budgets from a short summary; on error, falls back to **heuristic**. |
+
+Enable DSPy logging (`DSPY_LOG_HISTORY` / `DSPY_LOG_RLM_TRAJECTORY`) to print the resolved line: `[rlm_params:heuristic] min_k=…`.
 
 ---
 
